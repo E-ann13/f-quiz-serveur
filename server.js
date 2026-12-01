@@ -7,6 +7,7 @@
 // v1.9 : statistiques anonymes d'utilisation (stat) et page /stats?k=CLÉ_ADMIN
 // v1.10 : signalements des joueurs (rep) et page /reports?k=CLÉ_ADMIN
 // v1.16 : « Continuer avec Google » (cgoo) : la sauvegarde en ligne est reliée au compte Google (on ne garde que l'empreinte de son identifiant, ni e-mail ni nom)
+// v1.17 : Ligue entre amis : programme jour par jour (cfg.prog, une épreuve par jour)
 // v1.15 : clé de secours permanente de la sauvegarde en ligne (crk / crj) : suffit à tout récupérer si les données du navigateur sont effacées
 // v1.14 : classement Blitz de la semaine (lb blz : meilleur Blitz de reconnaissance visuelle toutes catégories, remis à zéro le lundi)
 // v1.13 : rendre son XP à un joueur qui a perdu sa progression (lbadm act 'gift' depuis le panneau de contrôle, récupérée par le jeu avec giftget)
@@ -369,13 +370,16 @@ async function suggList(m) {
 const LG_MAX_MEM = 40;
 const parisDay = t => { const d = new Date((t || Date.now()) + 3600e3); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()); };
 const dayUTC = s => { if (!DAY_RE.test(s || '')) return NaN; const [y, m, j] = s.split('-').map(Number); return Date.UTC(y, m - 1, j); };
+// épreuves possibles pour un jour de ligue
+const LG_KINDS = new Set(['photo', 'sil', 'name', 'mix', 'zoom', 'blur', 'puzzle', 'clues', 'first', 'flag', 'eng', 'call', 'tail', 'arpt', 'plan', 'tq-aero', 'tq-tech', 'tq-photo', 'tq-hist', 'tq-culture', 'tq-hangar', 'tq-arpt']);
 function lgCfg(c) {
   c = c && typeof c === 'object' ? c : {};
   const int = (v, a, b, d) => { v = Math.round(+v); return v >= a && v <= b ? v : d; };
   const strs = (a, n) => (Array.isArray(a) ? a : []).map(x => String(x).replace(/[^a-z0-9_-]/gi, '').slice(0, 20)).filter(Boolean).slice(0, n);
   return { n: int(c.n, 5, 20, 10), tech: int(c.tech, 0, 20, 3), fams: strs(c.fams, 8), lvl: int(c.lvl, 1, 3, 3), cats: strs(c.cats, 12), fame: !!c.fame,
     q: ['photo', 'sil', 'name', 'mix'].includes(c.q) ? c.q : 'mix', t: int(c.t, 8, 60, 20), nopt: int(c.nopt, 3, 6, 4),
-    era: ['all', 'pion', 'edg', 'ww2', 'froide', 'mod'].includes(c.era) ? c.era : 'all', nat: ['all', 'fr', 'us', 'uk', 'de', 'urss', 'it', 'jp'].includes(c.nat) ? c.nat : 'all', speed: c.speed !== false };
+    era: ['all', 'pion', 'edg', 'ww2', 'froide', 'mod'].includes(c.era) ? c.era : 'all', nat: ['all', 'fr', 'us', 'uk', 'de', 'urss', 'it', 'jp'].includes(c.nat) ? c.nat : 'all', speed: c.speed !== false,
+    prog: (Array.isArray(c.prog) ? c.prog : []).map(String).filter(k => LG_KINDS.has(k)).slice(0, 14) };
 }
 async function lgLoad(code) {
   if (!/^[A-Z2-9]{6}$/.test(code || '')) return null;
@@ -687,7 +691,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    res.end(JSON.stringify({ ok: true, v: '1.16', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
+    res.end(JSON.stringify({ ok: true, v: '1.17', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
     return;
   }
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
