@@ -7,6 +7,7 @@
 // v1.9 : statistiques anonymes d'utilisation (stat) et page /stats?k=CLÉ_ADMIN
 // v1.10 : signalements des joueurs (rep) et page /reports?k=CLÉ_ADMIN
 // v1.16 : « Continuer avec Google » (cgoo) : la sauvegarde en ligne est reliée au compte Google (on ne garde que l'empreinte de son identifiant, ni e-mail ni nom)
+// v1.18 : présence (pilotes en ligne) et invitations
 // v1.17 : Ligue entre amis : programme jour par jour (cfg.prog, une épreuve par jour)
 // v1.15 : clé de secours permanente de la sauvegarde en ligne (crk / crj) : suffit à tout récupérer si les données du navigateur sont effacées
 // v1.14 : classement Blitz de la semaine (lb blz : meilleur Blitz de reconnaissance visuelle toutes catégories, remis à zéro le lundi)
@@ -691,7 +692,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    res.end(JSON.stringify({ ok: true, v: '1.17', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
+    res.end(JSON.stringify({ ok: true, v: '1.18', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
     return;
   }
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
@@ -801,6 +802,30 @@ wss.on('connection', (ws) => {
         break;
       }
       case 'ping': send(ws, { t: 'pong', at: m.at }); break;
+      // ---- présence : pilotes en ligne sur l'accueil, invitation à une partie ----
+      case 'here': {
+        if (!ws.pres) ws.pres = { id: rid().slice(0, 10), since: now };
+        Object.assign(ws.pres, { name: cleanName(m.name || 'Pilote'), av: String(m.av || '').slice(0, 40), rank: String(m.rank || '').slice(0, 30), st: ['dispo', 'jeu', 'salon'].includes(m.st) ? m.st : 'dispo', at: now });
+        send(ws, { t: 'here', me: ws.pres.id });
+        break;
+      }
+      case 'who': {
+        const list = [];
+        wss.clients.forEach(c => { if (c !== ws && c.pres && c.readyState === 1 && list.length < 40) list.push({ id: c.pres.id, name: c.pres.name, av: c.pres.av, rank: c.pres.rank, st: c.pres.st }); });
+        send(ws, { t: 'who', list });
+        break;
+      }
+      case 'inv': case 'invr': {
+        if (!ws.pres) return;
+        if (m.t === 'inv' && now - (ws.invAt || 0) < 4000) return;
+        if (m.t === 'inv') ws.invAt = now;
+        let to = null; wss.clients.forEach(c => { if (c.pres && c.pres.id === String(m.to || '')) to = c; });
+        if (!to) { send(ws, { t: m.t + 'x', to: m.to }); break; }
+        const from = { id: ws.pres.id, name: ws.pres.name, av: ws.pres.av };
+        if (m.t === 'inv') send(to, { t: 'inv', from, game: ['gp', 'visual', 'radar'].includes(m.game) ? m.game : 'gp', code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) });
+        else send(to, { t: 'invr', from, ok: !!m.ok });
+        break;
+      }
       case 'leave': {
         if (!room || !me) return;
         room.players = room.players.filter(p => p !== me);
