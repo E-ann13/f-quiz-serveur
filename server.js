@@ -7,6 +7,7 @@
 // v1.9 : statistiques anonymes d'utilisation (stat) et page /stats?k=CLÉ_ADMIN
 // v1.10 : signalements des joueurs (rep) et page /reports?k=CLÉ_ADMIN
 // v1.16 : « Continuer avec Google » (cgoo) : la sauvegarde en ligne est reliée au compte Google (on ne garde que l'empreinte de son identifiant, ni e-mail ni nom)
+// v1.19 : Duel fantôme (ghput / ghlist / ghget / ghbeat / ghnews) : 5 dernières parties de chaque pilote gardées 30 jours, joueur battu prévenu
 // v1.18 : présence (pilotes en ligne) et invitations
 // v1.17 : Ligue entre amis : programme jour par jour (cfg.prog, une épreuve par jour)
 // v1.15 : clé de secours permanente de la sauvegarde en ligne (crk / crj) : suffit à tout récupérer si les données du navigateur sont effacées
@@ -101,6 +102,7 @@ function memCmd(c) {
     case 'LTRIM': { const l = mem.kv.get(k); if (Array.isArray(l)) mem.kv.set(k, l.slice(+c[2], +c[3] + 1)); return 'OK'; }
     case 'LRANGE': { const l = mem.kv.get(k); return Array.isArray(l) ? l.slice(+c[2], +c[3] < 0 ? undefined : +c[3] + 1) : []; }
     case 'LREM': { const l = mem.kv.get(k); if (!Array.isArray(l)) return 0; const n0 = l.length; mem.kv.set(k, l.filter(x => x !== String(c[3]))); return n0 - mem.kv.get(k).length; }
+    case 'ZREMRANGEBYSCORE': { const z = mem.z.get(k); if (!z) return 0; let n = 0; const lo = c[2] === '-inf' ? -Infinity : +c[2], hi = c[3] === '+inf' ? Infinity : +c[3]; [...z.entries()].forEach(([m, v]) => { if (v >= lo && v <= hi) { z.delete(m); n++; } }); return n; }
     case 'ZCARD': { const z = mem.z.get(k); return z ? z.size : 0; }
     case 'ZRANGE': {
       // ZRANGE key start stop [REV] WITHSCORES
@@ -593,6 +595,78 @@ async function invGet(m) {
   L.forEach(x => { try { const o = JSON.parse(x); if (o && now - o.at < INV_TTL * 1000 && rooms.has(o.code) && !list.some(y => y.code === o.code)) list.push(o); } catch (e) {} });
   return { list };
 }
+// ---------- Duel fantôme (v1.19) : on rejoue la partie d'un autre pilote, mêmes avions, mêmes propositions ----------
+const GH_TTL = 30 * 864e5, GH_MAX = 5, GHN_TTL = 14 * 864e5, GHN_MAX = 10;
+const GH_ID = /^[a-z0-9_-]{1,40}$/;
+function ghClean(r, m) {
+  if (!r || typeof r !== 'object') return null;
+  const ids = Array.isArray(r.ids) ? r.ids.slice(0, 30).map(String) : [];
+  const a = Array.isArray(r.a) ? r.a.slice(0, 30) : [];
+  if (ids.length < 5 || ids.length !== a.length || !ids.every(x => GH_ID.test(x))) return null;
+  const A = a.map(x => [x && x[0] ? 1 : 0, Math.max(-1, Math.min(9, Math.round(+(x && x[1])) || 0)), Math.max(0, Math.min(120000, Math.round(+(x && x[2])) || 0))]);
+  const int = (v, lo, hi) => { v = Math.round(+v); return Number.isFinite(v) && v >= lo && v <= hi ? v : null; };
+  const seed = int(r.seed, 0, 2147483647), np = int(r.np, 1, 5000), ver = int(r.ver, 1, 1e6), opts = int(r.opts, 2, 9);
+  if (seed === null || np === null || ver === null || opts === null) return null;
+  return { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), at: Date.now(), pid: m.pid, n: cleanName(m.n), av: cleanTxt(m.av, 40),
+    seed, np, ver, opts, traps: ['mix', 'cat', 'hard'].includes(r.traps) ? r.traps : 'cat', view: cleanTxt(r.view, 12) || 'photo', ts: int(r.ts, 0, 60) || 0,
+    ids, a: A, s: A.reduce((x, y) => x + y[0], 0), t: A.reduce((x, y) => x + y[2], 0), vs: typeof r.vs === 'string' && /^[a-z0-9:]{3,60}$/.test(r.vs) ? r.vs : undefined };
+}
+const ghBest = L => L.reduce((b, x) => !b || x.s / x.ids.length > b.s / b.ids.length || (x.s / x.ids.length === b.s / b.ids.length && x.t < b.t) ? x : b, null);
+const ghParse = L => (L || []).map(x => { try { return JSON.parse(x); } catch (e) { return null; } }).filter(x => x && Date.now() - x.at < GH_TTL);
+async function ghPut(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  const n = await db(['INCR', 'ghr:' + m.pid]); if (+n === 1) await db(['EXPIRE', 'ghr:' + m.pid, 60]);
+  if (+n > 8) return { error: 'busy' };
+  const r = ghClean(m.run, m); if (!r) return { error: 'bad' };
+  await dbMany([['LPUSH', 'gh:' + m.pid, JSON.stringify(r)], ['LTRIM', 'gh:' + m.pid, 0, GH_MAX - 1], ['EXPIRE', 'gh:' + m.pid, GH_TTL / 1000],
+    ['ZADD', 'ghz', r.at, m.pid], ['ZREMRANGEBYSCORE', 'ghz', '-inf', Date.now() - GH_TTL]]);
+  return { ok: true, gid: m.pid + ':' + r.id };
+}
+async function ghList(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  let pids = [], club = new Set();
+  if (m.mode === 'random') {
+    const flat = (await db(['ZRANGE', 'ghz', 0, 199, 'REV', 'WITHSCORES'])) || [];
+    for (let i = 0; i < flat.length; i += 2) if (flat[i] !== m.pid) pids.push(flat[i]);
+    for (let i = pids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pids[i], pids[j]] = [pids[j], pids[i]]; }
+    pids = pids.slice(0, 30);
+  } else {
+    pids = (Array.isArray(m.to) ? m.to : []).filter(okId).slice(0, 40);
+    let c = null; try { c = JSON.parse(await db(['GET', 'lbc:' + m.pid]) || 'null'); } catch (e) {}
+    if (c && c.k) { const f = (await db(['ZRANGE', 'lbcm:' + c.k, 0, 39, 'REV', 'WITHSCORES'])) || []; for (let i = 0; i < f.length; i += 2) club.add(f[i]); }
+    pids = [...new Set(pids.concat([...club]))].filter(x => x !== m.pid).slice(0, 60);
+  }
+  if (!pids.length) return { list: [] };
+  const res = await dbMany(pids.map(p => ['LRANGE', 'gh:' + p, 0, GH_MAX - 1]));
+  let list = pids.map((p, i) => { const b = ghBest(ghParse(res[i])); return b ? Object.assign(b, { gid: p + ':' + b.id, club: club.has(p) ? 1 : undefined }) : null; }).filter(Boolean);
+  if (m.mode === 'random') {
+    const lvl = Math.max(0, Math.min(1, +m.lvl || .6));
+    list.sort((x, y) => Math.abs(x.s / x.ids.length - lvl) - Math.abs(y.s / y.ids.length - lvl));
+    list = list.slice(0, 6);
+  } else list.sort((x, y) => y.at - x.at);
+  return { list };
+}
+async function ghGet(m) {
+  const g = String(m.gid || '').split(':'); if (g.length !== 2 || !okId(g[0])) return { error: 'bad' };
+  const r = ghParse(await db(['LRANGE', 'gh:' + g[0], 0, GH_MAX - 1])).find(x => x.id === g[1]);
+  return r ? { run: Object.assign(r, { gid: g[0] + ':' + r.id }) } : { error: 'gone' };
+}
+async function ghBeat(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  if (!okId(m.to) || m.to === m.pid) return { error: 'bad' };
+  const n = await db(['INCR', 'ghbr:' + m.pid]); if (+n === 1) await db(['EXPIRE', 'ghbr:' + m.pid, 600]);
+  if (+n > 10) return { error: 'busy' };
+  const int = (v, hi) => Math.max(0, Math.min(hi, Math.round(+v) || 0));
+  const x = JSON.stringify({ from: m.pid, n: cleanName(m.n), av: cleanTxt(m.av, 40), gid: /^[a-z0-9:]{3,60}$/.test(m.gid || '') ? m.gid : '', s: int(m.s, 30), t: int(m.ms, 3600000), os: int(m.os, 30), ot: int(m.oms, 3600000), q: int(m.q, 30), at: Date.now() });
+  await dbMany([['LPUSH', 'ghn:' + m.to, x], ['LTRIM', 'ghn:' + m.to, 0, GHN_MAX - 1], ['EXPIRE', 'ghn:' + m.to, GHN_TTL / 1000]]);
+  return { ok: true };
+}
+async function ghNews(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  const L = (await db(['LRANGE', 'ghn:' + m.pid, 0, GHN_MAX - 1])) || [];
+  if (L.length) await db(['DEL', 'ghn:' + m.pid]);
+  return { list: L.map(x => { try { return JSON.parse(x); } catch (e) { return null; } }).filter(Boolean) };
+}
 // ---------- comparaison de l'Examen du jour ----------
 // un score par joueur et par jour (le premier envoyé compte), en dixièmes de point (0 à 100) ; gardé 3 jours
 const DSC_KINDS = { exam: 100 };
@@ -616,7 +690,7 @@ async function dayGet(m) {
   let mine = null; if (okId(m.pid)) { const v = await db(['HGET', 'dsc:' + m.k + ':' + m.d, m.pid]); if (v != null) mine = +v; }
   return Object.assign({ mine }, await dayStats(m.k, m.d, mine));
 }
-const DATA_OPS = { giftget: giftGet, rep: repPut, stat: statPut, lbadm: lbAdmin, lgnew: lgNew, lgjoin: lgJoin, lgget: lgGet, lgput: lgPut, lgleave: lgLeave, clubm: clubMembers, clubq: clubSearch, sugg: suggAdd, sggl: suggList, lbput: lbPut, lbget: lbGet, lbdel: lbDel, cdel: cloudDel, cnew: cloudNew, cput: cloudPut, cget: cloudGet, clink: cloudLink, cjoin: cloudJoin, crk: cloudKey, crj: cloudRecover, cgoo: cloudGoogle, invsend: invSend, invget: invGet, dsc: daySub, dsg: dayGet };
+const DATA_OPS = { giftget: giftGet, rep: repPut, stat: statPut, lbadm: lbAdmin, lgnew: lgNew, lgjoin: lgJoin, lgget: lgGet, lgput: lgPut, lgleave: lgLeave, clubm: clubMembers, clubq: clubSearch, sugg: suggAdd, sggl: suggList, lbput: lbPut, lbget: lbGet, lbdel: lbDel, cdel: cloudDel, cnew: cloudNew, cput: cloudPut, cget: cloudGet, clink: cloudLink, cjoin: cloudJoin, crk: cloudKey, crj: cloudRecover, cgoo: cloudGoogle, invsend: invSend, invget: invGet, ghput: ghPut, ghlist: ghList, ghget: ghGet, ghbeat: ghBeat, ghnews: ghNews, dsc: daySub, dsg: dayGet };
 
 const createdBy = new Map(); // identifiant de création -> code (évite les salons en double après une coupure)
 const rooms = new Map(); // code -> {code, created, touched, players: [{id, token, name, ws, seat, leftAt}], log: []}
@@ -692,7 +766,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    res.end(JSON.stringify({ ok: true, v: '1.18', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
+    res.end(JSON.stringify({ ok: true, v: '1.19', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
     return;
   }
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
