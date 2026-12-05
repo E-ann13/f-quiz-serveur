@@ -448,6 +448,68 @@ async function lgLeave(m) {
   await db(['ZREM', 'lgm:' + m.code, m.pid]); return { ok: true };
 }
 
+// ---------- Course des ballons : course de montgolfières en temps réel (la météo se calcule sur les téléphones à partir du code) ----------
+// br:<code> (réglages), brm:<code> (membres, zset date d'arrivée), brp:<code>:<pid> (nom/avatar), bro:<code>:<pid> (ordres d'altitude [[minute, 0|1|2], …])
+const BR_MAX_MEM = 12, BR_MAPS = ['cappadoce', 'alpes', 'sahara'];
+async function brLoad(code) {
+  if (!/^[A-Z2-9]{6}$/.test(code || '')) return null;
+  const raw = await db(['GET', 'br:' + code]); if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+const brTtl = br => Math.max(3600, Math.round((br.start - Date.now()) / 1000) + (br.days + 20) * 86400);
+async function brNew(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  const days = [3, 5, 7].includes(+m.days) ? +m.days : 5;
+  const start = Math.round(+m.start); if (!(start > Date.now() - 2 * 3600e3 && start < Date.now() + 3 * 864e5)) return { error: 'start' };
+  const name = String(m.lname || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 32);
+  const br = { name: name && !rude(name) ? name : 'Course des ballons', host: m.pid, map: BR_MAPS.includes(m.map) ? m.map : 'cappadoce', days, start, at: Date.now() };
+  for (let n = 0; n < 30; n++) {
+    let code = ''; for (let i = 0; i < 6; i++) code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+    if ((await db(['SET', 'br:' + code, JSON.stringify(br), 'NX', 'EX', brTtl(br)])) === 'OK') return brJoin(Object.assign({}, m, { code }));
+  }
+  return { error: 'server' };
+}
+async function brJoin(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  const br = await brLoad(m.code); if (!br) return { error: 'gone' };
+  const already = await db(['ZSCORE', 'brm:' + m.code, m.pid]);
+  if (already === null || already === undefined) {
+    if (Date.now() > br.start + br.days * 864e5) return { error: 'over' };
+    if ((+(await db(['ZCARD', 'brm:' + m.code])) || 0) >= BR_MAX_MEM) return { error: 'full' };
+  }
+  const ttl = brTtl(br), meta = JSON.stringify({ n: cleanName(m.name), av: String(m.av || '').slice(0, 40), ban: String(m.ban || '').slice(0, 24) });
+  await dbMany([['ZADD', 'brm:' + m.code, already === null || already === undefined ? Date.now() : +already, m.pid], ['EXPIRE', 'brm:' + m.code, ttl], ['SET', 'brp:' + m.code + ':' + m.pid, meta, 'EX', ttl]]);
+  return brGet(m);
+}
+async function brGet(m) {
+  const br = await brLoad(m.code); if (!br) return { error: 'gone' };
+  const flat = (await db(['ZRANGE', 'brm:' + m.code, 0, BR_MAX_MEM - 1, 'WITHSCORES'])) || [];
+  const ids = []; for (let i = 0; i < flat.length; i += 2) ids.push(flat[i]);
+  const keys = []; ids.forEach(id => keys.push('brp:' + m.code + ':' + id, 'bro:' + m.code + ':' + id));
+  const vals = keys.length ? await db(['MGET'].concat(keys)) : [];
+  const members = ids.map((id, i) => {
+    let mt = {}, o = []; try { mt = JSON.parse(vals[i * 2] || '{}') || {}; } catch (e) {} try { o = JSON.parse(vals[i * 2 + 1] || '[]') || []; } catch (e) {}
+    return { n: mt.n || 'Pilote', av: mt.av || '', ban: mt.ban || '', o, me: id === m.pid, host: id === br.host };
+  });
+  return { code: m.code, race: Object.assign({}, br, { host: undefined }), members, isHost: br.host === m.pid, isMember: ids.includes(m.pid), now: Date.now() };
+}
+// ordres d'altitude : on ne peut pas réécrire le passé (marge de 15 min pour un réseau lent)
+async function brPut(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  const br = await brLoad(m.code); if (!br) return { error: 'gone' };
+  const sc = await db(['ZSCORE', 'brm:' + m.code, m.pid]); if (sc === null || sc === undefined) return { error: 'member' };
+  const end = br.days * 1440, past = Math.floor((Date.now() - br.start) / 60000) - 15;
+  let o = (Array.isArray(m.o) ? m.o : []).slice(0, 400).map(x => [Math.round(+(x && x[0])), Math.round(+(x && x[1]))]).filter(x => x[0] >= 0 && x[0] <= end && x[1] >= 0 && x[1] <= 2).sort((a, b) => a[0] - b[0]);
+  let old = []; try { old = JSON.parse((await db(['GET', 'bro:' + m.code + ':' + m.pid])) || '[]') || []; } catch (e) {}
+  if (past > 0) o = old.filter(x => x[0] <= past).concat(o.filter(x => x[0] > past));
+  await db(['SET', 'bro:' + m.code + ':' + m.pid, JSON.stringify(o), 'EX', brTtl(br)]);
+  return brGet(m);
+}
+async function brLeave(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  await db(['ZREM', 'brm:' + m.code, m.pid]); return { ok: true };
+}
+
 // ---------- Administration du classement (clé ADMIN_KEY dans les variables d'environnement de Render) ----------
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 async function lbAdmin(m) {
@@ -690,7 +752,7 @@ async function dayGet(m) {
   let mine = null; if (okId(m.pid)) { const v = await db(['HGET', 'dsc:' + m.k + ':' + m.d, m.pid]); if (v != null) mine = +v; }
   return Object.assign({ mine }, await dayStats(m.k, m.d, mine));
 }
-const DATA_OPS = { giftget: giftGet, rep: repPut, stat: statPut, lbadm: lbAdmin, lgnew: lgNew, lgjoin: lgJoin, lgget: lgGet, lgput: lgPut, lgleave: lgLeave, clubm: clubMembers, clubq: clubSearch, sugg: suggAdd, sggl: suggList, lbput: lbPut, lbget: lbGet, lbdel: lbDel, cdel: cloudDel, cnew: cloudNew, cput: cloudPut, cget: cloudGet, clink: cloudLink, cjoin: cloudJoin, crk: cloudKey, crj: cloudRecover, cgoo: cloudGoogle, invsend: invSend, invget: invGet, ghput: ghPut, ghlist: ghList, ghget: ghGet, ghbeat: ghBeat, ghnews: ghNews, dsc: daySub, dsg: dayGet };
+const DATA_OPS = { giftget: giftGet, rep: repPut, stat: statPut, lbadm: lbAdmin, lgnew: lgNew, lgjoin: lgJoin, lgget: lgGet, lgput: lgPut, lgleave: lgLeave, brnew: brNew, brjoin: brJoin, brget: brGet, brput: brPut, brleave: brLeave, clubm: clubMembers, clubq: clubSearch, sugg: suggAdd, sggl: suggList, lbput: lbPut, lbget: lbGet, lbdel: lbDel, cdel: cloudDel, cnew: cloudNew, cput: cloudPut, cget: cloudGet, clink: cloudLink, cjoin: cloudJoin, crk: cloudKey, crj: cloudRecover, cgoo: cloudGoogle, invsend: invSend, invget: invGet, ghput: ghPut, ghlist: ghList, ghget: ghGet, ghbeat: ghBeat, ghnews: ghNews, dsc: daySub, dsg: dayGet };
 
 const createdBy = new Map(); // identifiant de création -> code (évite les salons en double après une coupure)
 const rooms = new Map(); // code -> {code, created, touched, players: [{id, token, name, ws, seat, leftAt}], log: []}
