@@ -499,7 +499,7 @@ async function brPut(m) {
   const br = await brLoad(m.code); if (!br) return { error: 'gone' };
   const sc = await db(['ZSCORE', 'brm:' + m.code, m.pid]); if (sc === null || sc === undefined) return { error: 'member' };
   const end = br.days * 1440, past = Math.floor((Date.now() - br.start) / 60000) - 15;
-  let o = (Array.isArray(m.o) ? m.o : []).slice(0, 400).map(x => [Math.round(+(x && x[0])), Math.round(+(x && x[1]))]).filter(x => x[0] >= 0 && x[0] <= end && x[1] >= 0 && x[1] <= 2).sort((a, b) => a[0] - b[0]);
+  let o = (Array.isArray(m.o) ? m.o : []).slice(0, 400).map(x => [Math.round(+(x && x[0])), Math.round(+(x && x[1]))]).filter(x => x[0] >= 0 && x[0] <= end && x[1] >= 0 && x[1] <= 9).sort((a, b) => a[0] - b[0]);
   let old = []; try { old = JSON.parse((await db(['GET', 'bro:' + m.code + ':' + m.pid])) || '[]') || []; } catch (e) {}
   if (past > 0) o = old.filter(x => x[0] <= past).concat(o.filter(x => x[0] > past));
   await db(['SET', 'bro:' + m.code + ':' + m.pid, JSON.stringify(o), 'EX', brTtl(br)]);
