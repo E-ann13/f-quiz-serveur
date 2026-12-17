@@ -7,6 +7,7 @@
 // v1.9 : statistiques anonymes d'utilisation (stat) et page /stats?k=CLÉ_ADMIN
 // v1.10 : signalements des joueurs (rep) et page /reports?k=CLÉ_ADMIN
 // v1.16 : « Continuer avec Google » (cgoo) : la sauvegarde en ligne est reliée au compte Google (on ne garde que l'empreinte de son identifiant, ni e-mail ni nom)
+// v1.20 : Course des ballons — course ouverte permanente (bropen), notifications (brvapid / brsub, tournée /brtick), compteurs dans /stats
 // v1.19 : Duel fantôme (ghput / ghlist / ghget / ghbeat / ghnews) : 5 dernières parties de chaque pilote gardées 30 jours, joueur battu prévenu
 // v1.18 : présence (pilotes en ligne) et invitations
 // v1.17 : Ligue entre amis : programme jour par jour (cfg.prog, une épreuve par jour)
@@ -103,6 +104,9 @@ function memCmd(c) {
     case 'LRANGE': { const l = mem.kv.get(k); return Array.isArray(l) ? l.slice(+c[2], +c[3] < 0 ? undefined : +c[3] + 1) : []; }
     case 'LREM': { const l = mem.kv.get(k); if (!Array.isArray(l)) return 0; const n0 = l.length; mem.kv.set(k, l.filter(x => x !== String(c[3]))); return n0 - mem.kv.get(k).length; }
     case 'ZREMRANGEBYSCORE': { const z = mem.z.get(k); if (!z) return 0; let n = 0; const lo = c[2] === '-inf' ? -Infinity : +c[2], hi = c[3] === '+inf' ? Infinity : +c[3]; [...z.entries()].forEach(([m, v]) => { if (v >= lo && v <= hi) { z.delete(m); n++; } }); return n; }
+    case 'SADD': { const set = mem.kv.get(k) instanceof Set ? mem.kv.get(k) : new Set(); mem.kv.set(k, set); const n0 = set.size; c.slice(2).forEach(x => set.add(String(x))); return set.size - n0; }
+    case 'SREM': { const set = mem.kv.get(k); if (!(set instanceof Set)) return 0; const n0 = set.size; c.slice(2).forEach(x => set.delete(String(x))); return n0 - set.size; }
+    case 'SMEMBERS': { const set = mem.kv.get(k); return set instanceof Set ? [...set] : []; }
     case 'ZCARD': { const z = mem.z.get(k); return z ? z.size : 0; }
     case 'ZRANGE': {
       // ZRANGE key start stop [REV] WITHSCORES
@@ -450,7 +454,9 @@ async function lgLeave(m) {
 
 // ---------- Course des ballons : course de montgolfières en temps réel (la météo se calcule sur les téléphones à partir du code) ----------
 // br:<code> (réglages), brm:<code> (membres, zset date d'arrivée), brp:<code>:<pid> (nom/avatar), bro:<code>:<pid> (ordres d'altitude [[minute, 0|1|2], …])
-const BR_MAX_MEM = 12, BR_MAPS = ['cappadoce', 'alpes', 'sahara'];
+const BR_MAX_MEM = 12, BR_OPEN_MAX = 40, BR_MAPS = ['cappadoce', 'alpes', 'sahara'];
+const brCap = br => br && br.open ? BR_OPEN_MAX : BR_MAX_MEM;
+const brStat = f => { const d = new Date().toISOString().slice(0, 10); return dbMany([['HINCRBY', 'st:d:' + d, f, 1], ['EXPIRE', 'st:d:' + d, ST_TTL]]).catch(() => {}); };
 async function brLoad(code) {
   if (!/^[A-Z2-9]{6}$/.test(code || '')) return null;
   const raw = await db(['GET', 'br:' + code]); if (!raw) return null;
@@ -459,13 +465,13 @@ async function brLoad(code) {
 const brTtl = br => Math.max(3600, Math.round((br.start - Date.now()) / 1000) + (br.days + 20) * 86400);
 async function brNew(m) {
   if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
-  const days = [3, 5, 7].includes(+m.days) ? +m.days : 5;
+  const days = [0.25, 3, 5, 7].includes(+m.days) ? +m.days : 5;
   const start = Math.round(+m.start); if (!(start > Date.now() - 2 * 3600e3 && start < Date.now() + 3 * 864e5)) return { error: 'start' };
   const name = String(m.lname || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 32);
-  const br = { name: name && !rude(name) ? name : 'Course des ballons', host: m.pid, map: BR_MAPS.includes(m.map) ? m.map : 'cappadoce', days, start, at: Date.now() };
+  const br = { name: name && !rude(name) ? name : 'Course des ballons', host: m.pid, map: BR_MAPS.includes(m.map) ? m.map : 'cappadoce', days, start, pib: [0, 1, 3, 5].includes(+m.pib) ? +m.pib : 3, gh: m.gh ? 1 : 0, at: Date.now() };
   for (let n = 0; n < 30; n++) {
     let code = ''; for (let i = 0; i < 6; i++) code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
-    if ((await db(['SET', 'br:' + code, JSON.stringify(br), 'NX', 'EX', brTtl(br)])) === 'OK') return brJoin(Object.assign({}, m, { code }));
+    if ((await db(['SET', 'br:' + code, JSON.stringify(br), 'NX', 'EX', brTtl(br)])) === 'OK') { brStat('br:new'); return brJoin(Object.assign({}, m, { code })); }
   }
   return { error: 'server' };
 }
@@ -475,7 +481,10 @@ async function brJoin(m) {
   const already = await db(['ZSCORE', 'brm:' + m.code, m.pid]);
   if (already === null || already === undefined) {
     if (Date.now() > br.start + br.days * 864e5) return { error: 'over' };
-    if ((+(await db(['ZCARD', 'brm:' + m.code])) || 0) >= BR_MAX_MEM) return { error: 'full' };
+    // V408 : tout le monde part ensemble ; inscriptions fermées peu après le départ (sprint : au départ, 5 min de tolérance ; 3-7 jours : 1 h ; course ouverte : 2 h)
+    if (br.host !== m.pid && Date.now() > br.start + (br.open ? BR_OPEN_JOIN : br.days < 1 ? 5 * 60e3 : 3600e3)) return { error: 'closed' };
+    if ((+(await db(['ZCARD', 'brm:' + m.code])) || 0) >= brCap(br)) return { error: 'full' };
+    brStat(br.open ? 'br:open' : 'br:join'); db(['SADD', 'bract', m.code]).catch(() => {});
   }
   const ttl = brTtl(br), meta = JSON.stringify({ n: cleanName(m.name), av: String(m.av || '').slice(0, 40), ban: String(m.ban || '').slice(0, 24) });
   await dbMany([['ZADD', 'brm:' + m.code, already === null || already === undefined ? Date.now() : +already, m.pid], ['EXPIRE', 'brm:' + m.code, ttl], ['SET', 'brp:' + m.code + ':' + m.pid, meta, 'EX', ttl]]);
@@ -483,7 +492,7 @@ async function brJoin(m) {
 }
 async function brGet(m) {
   const br = await brLoad(m.code); if (!br) return { error: 'gone' };
-  const flat = (await db(['ZRANGE', 'brm:' + m.code, 0, BR_MAX_MEM - 1, 'WITHSCORES'])) || [];
+  const flat = (await db(['ZRANGE', 'brm:' + m.code, 0, brCap(br) - 1, 'WITHSCORES'])) || [];
   const ids = []; for (let i = 0; i < flat.length; i += 2) ids.push(flat[i]);
   const keys = []; ids.forEach(id => keys.push('brp:' + m.code + ':' + id, 'bro:' + m.code + ':' + id));
   const vals = keys.length ? await db(['MGET'].concat(keys)) : [];
@@ -491,7 +500,8 @@ async function brGet(m) {
     let mt = {}, o = []; try { mt = JSON.parse(vals[i * 2] || '{}') || {}; } catch (e) {} try { o = JSON.parse(vals[i * 2 + 1] || '[]') || []; } catch (e) {}
     return { n: mt.n || 'Pilote', av: mt.av || '', ban: mt.ban || '', o, me: id === m.pid, host: id === br.host };
   });
-  return { code: m.code, race: Object.assign({}, br, { host: undefined }), members, isHost: br.host === m.pid, isMember: ids.includes(m.pid), now: Date.now() };
+  let rx = []; try { rx = ((await db(['LRANGE', 'brx:' + m.code, 0, 11])) || []).map(v => { try { const o = JSON.parse(v); return { w: ids.indexOf(o.p), k: o.k, at: o.at }; } catch (e) { return null; } }).filter(o => o && o.w >= 0); } catch (e) {}
+  return { code: m.code, race: Object.assign({}, br, { host: undefined }), members, rx, isHost: br.host === m.pid, isMember: ids.includes(m.pid), now: Date.now() };
 }
 // ordres d'altitude : on ne peut pas réécrire le passé (marge de 15 min pour un réseau lent)
 async function brPut(m) {
@@ -499,12 +509,110 @@ async function brPut(m) {
   const br = await brLoad(m.code); if (!br) return { error: 'gone' };
   const sc = await db(['ZSCORE', 'brm:' + m.code, m.pid]); if (sc === null || sc === undefined) return { error: 'member' };
   const end = br.days * 1440, past = Math.floor((Date.now() - br.start) / 60000) - 15;
-  let o = (Array.isArray(m.o) ? m.o : []).slice(0, 400).map(x => [Math.round(+(x && x[0])), Math.round(+(x && x[1]))]).filter(x => x[0] >= 0 && x[0] <= end && x[1] >= 0 && x[1] <= 9).sort((a, b) => a[0] - b[0]);
+  let o = (Array.isArray(m.o) ? m.o : []).slice(0, 400).map(x => [Math.round(+(x && x[0])), Math.round(+(x && x[1]))]).filter(x => x[0] >= 0 && x[0] <= end && x[1] >= 0 && x[1] <= 40).sort((a, b) => a[0] - b[0]);
   let old = []; try { old = JSON.parse((await db(['GET', 'bro:' + m.code + ':' + m.pid])) || '[]') || []; } catch (e) {}
   if (past > 0) o = old.filter(x => x[0] <= past).concat(o.filter(x => x[0] > past));
   await db(['SET', 'bro:' + m.code + ':' + m.pid, JSON.stringify(o), 'EX', brTtl(br)]);
   return brGet(m);
 }
+// réactions rapides (autocollants prédéfinis, pas de texte libre) : 1 toutes les 8 s par joueur, on garde les 12 dernières
+const BR_RX = ['bravo', 'bye', 'haha', 'aie'];
+async function brReact(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  if (!BR_RX.includes(m.k)) return { error: 'bad' };
+  const br = await brLoad(m.code); if (!br) return { error: 'gone' };
+  const sc = await db(['ZSCORE', 'brm:' + m.code, m.pid]); if (sc === null || sc === undefined) return { error: 'member' };
+  if ((await db(['SET', 'brrl:' + m.code + ':' + m.pid, '1', 'NX', 'EX', 8])) !== 'OK') return { error: 'slow' };
+  await db(['LPUSH', 'brx:' + m.code, JSON.stringify({ p: m.pid, k: m.k, at: Date.now() })]);
+  await db(['LTRIM', 'brx:' + m.code, 0, 11]); await db(['EXPIRE', 'brx:' + m.code, brTtl(br)]);
+  return brGet(m);
+}
+// ---------- course ouverte : une nouvelle chaque jour à midi (heure de Paris en hiver), 3 jours, fantômes, ouverte à tous ----------
+// on peut la rejoindre jusqu'à 2 h après le départ ; ensuite on propose celle du lendemain
+const BR_OPEN_H = 11, BR_OPEN_JOIN = 2 * 3600e3;   // V408 : 2 h (avant 12 h)
+function brOpenSlot(now) {
+  const d0 = new Date(now); let st = Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth(), d0.getUTCDate(), BR_OPEN_H);
+  if (now > st + BR_OPEN_JOIN) st += 864e5;                       // trop tard pour celle du jour : celle de demain
+  const day = Math.round(st / 864e5); let code = 'Z', n = day;
+  for (let i = 0; i < 5; i++) { code += CODE_ALPHABET[n % CODE_ALPHABET.length]; n = Math.floor(n / CODE_ALPHABET.length); }
+  return { code, start: st, map: BR_MAPS[day % BR_MAPS.length] };
+}
+async function brOpen(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  const S = brOpenSlot(Date.now());
+  let br = await brLoad(S.code);
+  if (!br) { br = { name: 'Course ouverte', host: 'srv', map: S.map, days: 3, start: S.start, pib: 3, gh: 1, open: 1, at: Date.now() }; await db(['SET', 'br:' + S.code, JSON.stringify(br), 'NX', 'EX', brTtl(br)]); br = await brLoad(S.code); }
+  if (!m.join) { const n = +(await db(['ZCARD', 'brm:' + S.code])) || 0, me = await db(['ZSCORE', 'brm:' + S.code, m.pid]); return { open: { code: S.code, map: br.map, start: br.start, days: br.days, n, me: me !== null && me !== undefined } }; }
+  return brJoin(Object.assign({}, m, { code: S.code }));
+}
+
+// ---------- notifications (Web Push) : dépassé, orage sur la route, fin de course ----------
+// clés VAPID créées une seule fois et gardées dans la base ; abonnements par pilote (bps:<pid>, 60 jours)
+let webpush = null; try { webpush = require('web-push'); } catch (e) {}
+let VAPID = null;
+async function vapid() {
+  if (VAPID || !webpush) return VAPID;
+  let raw = await db(['GET', 'vapid']); if (!raw) { const k = webpush.generateVAPIDKeys(); await db(['SET', 'vapid', JSON.stringify(k), 'NX']); raw = await db(['GET', 'vapid']); }
+  try { VAPID = JSON.parse(raw); webpush.setVapidDetails('mailto:fquiz.contact@gmail.com', VAPID.publicKey, VAPID.privateKey); } catch (e) { VAPID = null; }
+  return VAPID;
+}
+async function brVapid() { const v = await vapid(); return v ? { key: v.publicKey } : { error: 'off' }; }
+async function brSub(m) {
+  if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
+  if (m.off) { await db(['DEL', 'bps:' + m.pid]); return { ok: true }; }
+  const sub = m.sub; if (!sub || typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys || JSON.stringify(sub).length > 1500) return { error: 'bad' };
+  await db(['SET', 'bps:' + m.pid, JSON.stringify({ endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh || ''), auth: String(sub.keys.auth || '') } }), 'EX', 60 * 86400]);
+  return { ok: true };
+}
+async function pushTo(pid, msg) {
+  if (process.env.BR_PUSH_LOG) { console.log('PUSH', pid.slice(0, 6), JSON.stringify(msg)); return; }   // essais locaux
+  if (!(await vapid())) return;
+  const raw = await db(['GET', 'bps:' + pid]); if (!raw) return;
+  try { await webpush.sendNotification(JSON.parse(raw), JSON.stringify(msg), { TTL: 3 * 3600 }); }
+  catch (e) { if (e && (e.statusCode === 404 || e.statusCode === 410)) await db(['DEL', 'bps:' + pid]); }
+}
+// moteur de la course (le même que dans le jeu) pour savoir qui dépasse qui et où vont les orages
+let BRE = null; try { BRE = new Function(require('fs').readFileSync(require('path').join(__dirname, 'br-engine.js'), 'utf8') + '\n;return BRE;')(); } catch (e) { console.error('br-engine', e.message); }
+const parisH = t => { try { const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Paris', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(t)); const g = k => +(p.find(x => x.type === k) || {}).value || 0; return g('hour') + g('minute') / 60; } catch (e) { return new Date(t).getUTCHours() + 1; } };
+let ticking = false, tickShift = 0;
+async function brTick() {
+  if (ticking || !BRE || !(await vapid())) return { ok: false }; ticking = true;
+  let sent = 0;
+  try {
+    const codes = ((await db(['SMEMBERS', 'bract'])) || []).slice(0, 300), now = Date.now() + (process.env.BR_PUSH_LOG ? tickShift : 0), quiet = (h => h >= 22 || h < 8)(parisH(now));
+    for (const code of codes) {
+      const br = await brLoad(code); if (!br) { await db(['SREM', 'bract', code]); continue; }
+      const C = BRE.make(BRE.hash('br:' + code), br.map, br.days, parisH(br.start)), tNow = (now - br.start) / 60000;
+      if (tNow < 0) continue;
+      if (tNow > C.end + 1440) { await db(['SREM', 'bract', code]); continue; }
+      const fz = (await db(['ZRANGE', 'brm:' + code, 0, brCap(br) - 1, 'WITHSCORES'])) || [], flat = fz.filter((_, i) => i % 2 === 0);
+      const ov = flat.length ? await db(['MGET'].concat(flat.map(id => 'bro:' + code + ':' + id), flat.map(id => 'brp:' + code + ':' + id))) : [];
+      const R = flat.map((id, i) => { let o = [], n = 'Pilote'; try { o = JSON.parse(ov[i] || '[]') || []; } catch (e) {} try { n = (JSON.parse(ov[flat.length + i] || '{}') || {}).n || n; } catch (e) {} return { id, n, o }; });
+      if (br.gh) BRE.GHOSTS.forEach((G, k) => R.push({ id: 'g' + k, n: G.n, o: BRE.ghostOrders(C, G, k), ghost: true }));
+      const tf = Math.min(tNow, C.end);
+      R.forEach(x => { const t = BRE.track(C, x.o, Math.floor(tf / BRE.STEP) * BRE.STEP); x.t = t; x.arr = t.arr != null && t.arr <= tf ? t.arr : null; x.p = t.pts[t.pts.length - 1]; x.left = x.arr != null ? 0 : BRE.left(C, x.p); });
+      R.sort((a, b) => (a.arr != null ? a.arr : 1e9) - (b.arr != null ? b.arr : 1e9) || a.left - b.left); R.forEach((x, i) => x.rank = i + 1);
+      const ended = tNow >= C.end;
+      for (const x of R) { if (x.ghost) continue;
+        const K = 'brn:' + code + ':' + x.id, st = JSON.parse((await db(['GET', K])) || '{}'), url = './#ballon-' + code; let msg = null;
+        if (!st.go && tNow < 60 && !ended) { st.go = 1; msg = { t: 'Le départ est donné !', b: br.name + ' : choisis ton altitude, les ballons décollent.', u: url, tag: 'br-' + code }; brStat('br:go'); }   // V408 : notification de départ
+        else if (ended) { if (!st.end) { st.end = 1; msg = { t: 'Course terminée', b: 'Tu finis ' + x.rank + (x.rank === 1 ? 'er' : 'e') + ' sur ' + R.length + ' · ' + br.name, u: url, tag: 'br-' + code }; brStat('br:fin'); } }
+        else if (!quiet && (!st.at || now - st.at > 2 * 3600e3) && x.arr == null) {
+          // orage sur la route dans les 2 h qui viennent (avec ses ordres actuels)
+          const ahead = BRE.track(C, x.o, Math.min(C.end, tf + 120)), i0 = Math.floor(tf / BRE.STEP); let stIn = -1;
+          for (let i = i0 + 1; i < ahead.pts.length; i++) { const p = ahead.pts[i]; if (p[3] < BRE.STORM_TOP && BRE.inStorm(C, p[0], p[1], i * BRE.STEP / 60)) { stIn = (i - i0) * BRE.STEP; break; } }
+          if (stIn > 0 && !(st.storm && now - st.storm < 8 * 3600e3)) { st.storm = now; msg = { t: 'Orage sur ta route', b: 'Dans ' + (stIn < 60 ? stIn + ' min' : Math.round(stIn / 60) + ' h') + ' : change d’altitude pour l’éviter.', u: url, tag: 'br-' + code }; }
+          else if (st.rank && x.rank > st.rank) { const by = R[x.rank - 2]; msg = { t: 'Tu as été dépassé', b: (by ? by.n + ' passe devant toi' : 'Tu recules') + ' : ' + x.rank + 'e sur ' + R.length + '.', u: url, tag: 'br-' + code }; }
+        }
+        st.rank = x.rank;
+        if (msg) { st.at = now; await pushTo(x.id, msg); sent++; }
+        await db(['SET', K, JSON.stringify(st), 'EX', brTtl(br)]);
+      }
+    }
+  } catch (e) { console.error('brTick', e.message); }
+  ticking = false; return { ok: true, sent };
+}
+setInterval(() => { brTick().catch(() => {}); }, 10 * 60 * 1000);
 async function brLeave(m) {
   if (!(await lbAuth(m.pid, m.pkey))) return { error: 'auth' };
   await db(['ZREM', 'brm:' + m.code, m.pid]); return { ok: true };
@@ -602,7 +710,7 @@ async function repPage() {
 }
 const hObj = a => { const o = {}; for (let i = 0; a && i < a.length; i += 2) o[a[i]] = +a[i + 1]; return o; };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const MODE_FR = { 'radar-ia': 'Contact radar (IA)', 'radar-local': 'Contact radar (même téléphone)', 'radar-online': 'Contact radar (en ligne)', relay: 'Relais', daily: 'Avion du jour', free: 'Avion mystère libre', arpt: 'Approche finale', visual: 'Reconnaissance visuelle', 'visual-online': 'Visuel en ligne', squawk: 'Squawk', exam: 'Examen', gp: 'Grand Prix', 'tourn-online': 'Tournoi en ligne', club: 'Soirée club', league: 'Ligue', engines: 'Motoriste' };
+const MODE_FR = { 'radar-ia': 'Contact radar (IA)', 'radar-local': 'Contact radar (même téléphone)', 'radar-online': 'Contact radar (en ligne)', relay: 'Relais', daily: 'Avion du jour', free: 'Avion mystère libre', arpt: 'Approche finale', visual: 'Reconnaissance visuelle', 'visual-online': 'Visuel en ligne', squawk: 'Squawk', exam: 'Examen', gp: 'Grand Prix', 'tourn-online': 'Tournoi en ligne', club: 'Soirée club', league: 'Ligue', engines: 'Motoriste', balloon: 'Course des ballons (visites)' };
 async function statPage(days) {
   const D = []; for (let i = 0; i < days; i++) { const d = new Date(Date.now() - i * 86400000); D.push(d.toISOString().slice(0, 10)); }
   const cmds = [];
@@ -627,6 +735,7 @@ table{width:100%;border-collapse:collapse;font-size:13.5px}td,th{padding:6px 8px
 <h1>📊 F-QUIZ · statistiques anonymes</h1><p class="s">${days} derniers jours · mis à jour ${esc(new Date().toLocaleString('fr-FR', { timeZone: 'Europe/Paris' }))}</p>
 <div class="k"><div><b>${rows[0] ? rows[0].u : 0}</b><small>joueurs aujourd’hui</small></div><div><b>${wk[0].u}</b><small>joueurs cette semaine</small></div><div><b>${n30}</b><small>nouveaux joueurs (${days} j)</small></div><div><b>${all}</b><small>joueurs depuis le début</small></div><div><b>${tot.open || 0}</b><small>ouvertures du jeu (${days} j)</small></div><div><b>${tot.app || 0}</b><small>ouvertures en appli installée</small></div></div>
 <h2>Modes joués (${days} j)</h2><table><tr><th>Mode</th><th></th><th>Lancées</th><th>Finies</th><th>Abandon</th></tr>${modes.map(m => { const s = tot['s:' + m] || 0, e = Math.min(s, tot['e:' + m] || 0); return `<tr><td>${esc(MODE_FR[m] || m)}</td><td class="b">${bar(s, maxM, '#f2c14e')}</td><td class="n">${s}</td><td class="n">${e}</td><td class="n">${s ? Math.round((1 - e / s) * 100) + ' %' : '—'}</td></tr>`; }).join('') || '<tr><td colspan="5">Pas encore de données.</td></tr>'}</table>
+<h2>Course des ballons (${days} j)</h2><table><tr><td>Courses créées entre amis</td><td class="n">${tot['br:new'] || 0}</td></tr><tr><td>Courses entre amis rejointes</td><td class="n">${tot['br:join'] || 0}</td></tr><tr><td>Inscriptions à la course ouverte</td><td class="n">${tot['br:open'] || 0}</td></tr><tr><td>Pilotes arrivés au bout d’une course</td><td class="n">${tot['br:fin'] || 0}</td></tr><tr><td>Visites de course</td><td class="n">${tot['s:balloon'] || 0}</td></tr></table>
 <h2>Joueurs par jour</h2><table><tr><th>Jour</th><th></th><th>Joueurs</th><th>Nouveaux</th><th>Ouvertures</th></tr>${rows.map(r => `<tr><td>${r.d.slice(8)}/${r.d.slice(5, 7)}</td><td class="b">${bar(r.u, maxU, '#5fd38d')}</td><td class="n">${r.u}</td><td class="n">${r.h.new || 0}</td><td class="n">${r.h.open || 0}</td></tr>`).join('')}</table>
 <h2>Joueurs par semaine</h2><table>${wk.map(x => `<tr><td>${esc(x.w)}</td><td class="n">${x.u}</td></tr>`).join('')}</table>
 <h2>Appareils (${days} j)</h2><table>${Object.entries(devT).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${v}</td></tr>`).join('')}</table>
@@ -752,7 +861,7 @@ async function dayGet(m) {
   let mine = null; if (okId(m.pid)) { const v = await db(['HGET', 'dsc:' + m.k + ':' + m.d, m.pid]); if (v != null) mine = +v; }
   return Object.assign({ mine }, await dayStats(m.k, m.d, mine));
 }
-const DATA_OPS = { giftget: giftGet, rep: repPut, stat: statPut, lbadm: lbAdmin, lgnew: lgNew, lgjoin: lgJoin, lgget: lgGet, lgput: lgPut, lgleave: lgLeave, brnew: brNew, brjoin: brJoin, brget: brGet, brput: brPut, brleave: brLeave, clubm: clubMembers, clubq: clubSearch, sugg: suggAdd, sggl: suggList, lbput: lbPut, lbget: lbGet, lbdel: lbDel, cdel: cloudDel, cnew: cloudNew, cput: cloudPut, cget: cloudGet, clink: cloudLink, cjoin: cloudJoin, crk: cloudKey, crj: cloudRecover, cgoo: cloudGoogle, invsend: invSend, invget: invGet, ghput: ghPut, ghlist: ghList, ghget: ghGet, ghbeat: ghBeat, ghnews: ghNews, dsc: daySub, dsg: dayGet };
+const DATA_OPS = { giftget: giftGet, rep: repPut, stat: statPut, lbadm: lbAdmin, lgnew: lgNew, lgjoin: lgJoin, lgget: lgGet, lgput: lgPut, lgleave: lgLeave, brnew: brNew, brjoin: brJoin, brget: brGet, brput: brPut, brleave: brLeave, brreact: brReact, bropen: brOpen, brvapid: brVapid, brsub: brSub, clubm: clubMembers, clubq: clubSearch, sugg: suggAdd, sggl: suggList, lbput: lbPut, lbget: lbGet, lbdel: lbDel, cdel: cloudDel, cnew: cloudNew, cput: cloudPut, cget: cloudGet, clink: cloudLink, cjoin: cloudJoin, crk: cloudKey, crj: cloudRecover, cgoo: cloudGoogle, invsend: invSend, invget: invGet, ghput: ghPut, ghlist: ghList, ghget: ghGet, ghbeat: ghBeat, ghnews: ghNews, dsc: daySub, dsg: dayGet };
 
 const createdBy = new Map(); // identifiant de création -> code (évite les salons en double après une coupure)
 const rooms = new Map(); // code -> {code, created, touched, players: [{id, token, name, ws, seat, leftAt}], log: []}
@@ -826,9 +935,14 @@ const server = http.createServer((req, res) => {
       e => { console.error('reports', e.message); res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }); res.end('Base indisponible.'); });
     return;
   }
+  if (req.url.startsWith('/brtick')) {
+    const sh = req.url.match(/[?&]h=(-?[\d.]+)/); if (process.env.BR_PUSH_LOG && sh) tickShift = +sh[1] * 3600e3;   // essais locaux : avancer le temps
+    brTick().then(r => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(r)); }).catch(() => { res.writeHead(500); res.end('{}'); });
+    return;
+  }
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    res.end(JSON.stringify({ ok: true, v: '1.19', google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
+    res.end(JSON.stringify({ ok: true, v: '1.20', push: !!webpush, br: !!BRE, google: !!GOOGLE_CLIENT_ID, rooms: rooms.size, uptime: Math.round(process.uptime()), db: DB_ON ? 'upstash' : 'memoire' }));
     return;
   }
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
@@ -958,7 +1072,7 @@ wss.on('connection', (ws) => {
         let to = null; wss.clients.forEach(c => { if (c.pres && c.pres.id === String(m.to || '')) to = c; });
         if (!to) { send(ws, { t: m.t + 'x', to: m.to }); break; }
         const from = { id: ws.pres.id, name: ws.pres.name, av: ws.pres.av };
-        if (m.t === 'inv') send(to, { t: 'inv', from, game: ['gp', 'visual', 'radar'].includes(m.game) ? m.game : 'gp', code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) });
+        if (m.t === 'inv') send(to, { t: 'inv', from, game: ['gp', 'visual', 'visuel', 'radar', 'oral', 'tourn', 'appr'].includes(m.game) ? m.game : 'gp', code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) });
         else send(to, { t: 'invr', from, ok: !!m.ok });
         break;
       }
