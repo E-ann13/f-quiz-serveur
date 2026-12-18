@@ -1072,7 +1072,7 @@ wss.on('connection', (ws) => {
         let to = null; wss.clients.forEach(c => { if (c.pres && c.pres.id === String(m.to || '')) to = c; });
         if (!to) { send(ws, { t: m.t + 'x', to: m.to }); break; }
         const from = { id: ws.pres.id, name: ws.pres.name, av: ws.pres.av };
-        if (m.t === 'inv') send(to, { t: 'inv', from, game: ['gp', 'visual', 'visuel', 'radar', 'oral', 'tourn', 'appr'].includes(m.game) ? m.game : 'gp', code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) });
+        if (m.t === 'inv') send(to, { t: 'inv', from, game: ['gp', 'visual', 'visuel', 'radar', 'oral', 'tourn', 'appr', 'tally'].includes(m.game) ? m.game : 'gp', code: String(m.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) });
         else send(to, { t: 'invr', from, ok: !!m.ok });
         break;
       }
